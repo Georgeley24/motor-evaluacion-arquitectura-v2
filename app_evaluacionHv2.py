@@ -4,15 +4,24 @@ import datetime
 import os
 import re
 import io
+import json
 import math
 import random
 import unicodedata
+from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Circle, FancyArrowPatch
+
+try:
+    from google import genai
+    from google.genai import types
+    GENAI_AVAILABLE = True
+except ImportError:
+    GENAI_AVAILABLE = False
 
 st.set_page_config(page_title="Motor de Evaluación Arquitectónica V2.0", layout="wide")
 
@@ -93,8 +102,22 @@ if "entregables_guardados" not in st.session_state:
     st.session_state.entregables_guardados = {}
 if "pdfs_normativa_guardados" not in st.session_state:
     st.session_state.pdfs_normativa_guardados = []
+if "renders_10_guardados" not in st.session_state:
+    st.session_state.renders_10_guardados = []
+if "auditoria_10_cache" not in st.session_state:
+    st.session_state.auditoria_10_cache = {}
 if "evaluacion_activa" not in st.session_state:
     st.session_state.evaluacion_activa = False
+if "parametros_07_para_10" not in st.session_state:
+    st.session_state.parametros_07_para_10 = []
+if "filas_no_validas_07" not in st.session_state:
+    st.session_state.filas_no_validas_07 = []
+if "parametros_08_para_10" not in st.session_state:
+    st.session_state.parametros_08_para_10 = []
+if "parametros_09_para_10" not in st.session_state:
+    st.session_state.parametros_09_para_10 = []
+if "filas_no_validas_09" not in st.session_state:
+    st.session_state.filas_no_validas_09 = []
 if "resultado_evaluacion" not in st.session_state:
     st.session_state.resultado_evaluacion = None
 
@@ -144,7 +167,7 @@ deliverables_config = [
     ("07_concepto_volumetria.xlsx", "07. Concepto y Volumetría", 10),
     ("08_caracteristicas_tecnicas.xlsx", "08. Características Técnicas", 5),
     ("09_catalogo_especificaciones.xlsx", "09. Catálogo de Especificaciones", 5),
-    ("10_verificacion_propuesta.xlsx", "10. Verificación de Propuesta", 15)
+    ("10_verificacion_propuesta.xlsx", "10. Verificación de Propuesta (Renders)", 15)
 ]
 
 # 01. Marco Normativo (Persistencia escalonada)
@@ -178,8 +201,8 @@ if file_normativa_xlsx is not None:
 if "01_normativa.xlsx" in st.session_state.entregables_guardados:
     st.sidebar.caption("✅ `01_normativa.xlsx` listo y conservado en memoria.")
 
-# Resto de entregables (02 al 10) con persistencia escalonada
-for filename, label, weight in deliverables_config[1:]:
+# Resto de entregables (02 al 09 en Excel) con persistencia escalonada
+for filename, label, weight in deliverables_config[1:-1]:
     st.sidebar.subheader(label)
     uploaded_file = st.sidebar.file_uploader(f"Matriz Excel ({filename})", type=["xlsx"], key=filename)
     if uploaded_file is not None:
@@ -205,13 +228,39 @@ for filename, label, weight in deliverables_config[1:]:
     if filename in st.session_state.entregables_guardados:
         st.sidebar.caption(f"✅ `{filename}` conservado en memoria.")
 
+# 10. Verificación de Propuesta mediante Múltiples Renders
+st.sidebar.subheader("10. Verificación de Propuesta (Renders)")
+st.sidebar.caption("Nombre del archivo (sin extensión) = `id_espacio` exacto del Programa Arquitectónico (Plantilla 04).")
+archivos_renders_10 = st.sidebar.file_uploader(
+    "Carga múltiple de renders finales",
+    type=["png", "jpg", "jpeg", "webp"],
+    accept_multiple_files=True,
+    key="p10_renders_multi",
+)
+
+if archivos_renders_10:
+    st.session_state.renders_10_guardados = [
+        {
+            "name": img.name,
+            "stem": Path(img.name).stem,
+            "mime": img.type or "image/png",
+            "bytes": img.getvalue(),
+        }
+        for img in archivos_renders_10
+    ]
+
+if st.session_state.renders_10_guardados:
+    st.sidebar.success(f"🖼️ {len(st.session_state.renders_10_guardados)} render(es) guardado(s) en sesión.")
+
 with st.sidebar.expander("🗂️ Entregables guardados en esta sesión", expanded=False):
     cargados_keys = list(st.session_state.entregables_guardados.keys())
     if cargados_keys:
         for k_file in cargados_keys:
             st.write(f"• {k_file}")
     else:
-        st.write("Sin archivos cargados aún.")
+        st.write("Sin archivos Excel cargados aún.")
+    if st.session_state.renders_10_guardados:
+        st.write(f"• 10. Renders cargados ({len(st.session_state.renders_10_guardados)} archivo(s))")
 
 def extraer_numeros_texto(valor):
     if valor is None or pd.isna(valor):
@@ -236,6 +285,149 @@ def extraer_entero_estricto(valor):
 def normalizar_texto_clave(valor):
     t = "" if valor is None or pd.isna(valor) else str(valor).strip().lower()
     return "".join(c for c in unicodedata.normalize("NFD", t) if unicodedata.category(c) != "Mn")
+
+def _obtener_api_key_gemini() -> str:
+    try:
+        if "GEMINI_API_KEY" in st.secrets and st.secrets["GEMINI_API_KEY"]:
+            return str(st.secrets["GEMINI_API_KEY"]).strip()
+    except Exception:
+        pass
+    return os.getenv("GEMINI_API_KEY", "").strip()
+
+def _extraer_ids_exactos_programa_04(df_programa) -> set:
+    if df_programa is None or not isinstance(df_programa, pd.DataFrame) or df_programa.empty:
+        return set()
+    col_id = None
+    for cand in ["id_espacio", "Id_espacio", "ID_ESPACIO", "id", "ID"]:
+        if cand in df_programa.columns:
+            col_id = cand
+            break
+    if col_id is None:
+        return set()
+    return {
+        str(val).strip()
+        for val in df_programa[col_id].dropna().tolist()
+        if str(val).strip() != ""
+    }
+
+def _formatear_criterios_07_08_09(id_espacio: str) -> str:
+    bloques = []
+
+    p07 = st.session_state.get("parametros_07_para_10", [])
+    if p07:
+        lineas_07 = [
+            f"- [{item.get('parametro_o_eje', 'Eje')}] {item.get('mini_prompt', '')}"
+            for item in p07
+        ]
+        bloques.append("PLANTILLA 07 (Concepto y Volumetría):\n" + "\n".join(lineas_07))
+
+    p08 = st.session_state.get("parametros_08_para_10", [])
+    if p08:
+        lineas_08 = [
+            f"- [{item.get('categoria_tecnica', item.get('parametro_o_eje', 'Técnica'))}] {item.get('mini_prompt', '')}"
+            for item in p08
+        ]
+        bloques.append("PLANTILLA 08 (Características Técnicas):\n" + "\n".join(lineas_08))
+
+    p09 = st.session_state.get("parametros_09_para_10", [])
+    if p09:
+        coincidentes = [
+            item for item in p09
+            if str(item.get("id_espacio_g", item.get("Id_espacio", ""))).strip() == id_espacio
+        ]
+        fuente_09 = coincidentes if coincidentes else p09
+        lineas_09 = [
+            f"- [Espacio: {item.get('id_espacio_g', item.get('Id_espacio', 'N/D'))} | Elemento: {item.get('elemento_arquitectonico_b', '')} | Material: {item.get('material_propuesto_c', '')}] {item.get('mini_prompt', '')}"
+            for item in fuente_09
+        ]
+        etiqueta_09 = "coincidentes con el ID exacto" if coincidentes else "catálogo general"
+        bloques.append(f"PLANTILLA 09 (Catálogo de Especificaciones - {etiqueta_09}):\n" + "\n".join(lineas_09))
+
+    if not bloques:
+        return "No hay mini-prompts previos registrados en sesión para las Plantillas 07, 08 y 09."
+    return "\n\n".join(bloques)
+
+def _parsear_respuesta_json_gemini(texto: str) -> dict:
+    limpio = (texto or "").strip()
+    match_bloque = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", limpio, flags=re.DOTALL)
+    if match_bloque:
+        limpio = match_bloque.group(1)
+    else:
+        inicio = limpio.find("{")
+        fin = limpio.rfind("}")
+        if inicio != -1 and fin != -1 and fin > inicio:
+            limpio = limpio[inicio:fin + 1]
+    return json.loads(limpio)
+
+def auditar_render_con_gemini(file_bytes: bytes, mime_type: str, id_espacio: str, criterios_previos: str, modelo: str = "gemini-2.5-flash") -> dict:
+    api_key = _obtener_api_key_gemini()
+    if not GENAI_AVAILABLE:
+        return {
+            "autorizada": False,
+            "prompt_imagen": "",
+            "coherencia_resumen": "Falta instalar `google-genai` en el entorno para realizar la auditoría multimodal.",
+            "error": "SDK no disponible",
+        }
+    if not api_key:
+        return {
+            "autorizada": False,
+            "prompt_imagen": "",
+            "coherencia_resumen": "No se detectó `GEMINI_API_KEY` en `st.secrets` ni en variables de entorno.",
+            "error": "API Key faltante",
+        }
+
+    client = genai.Client(api_key=api_key)
+    prompt_auditoria = f"""
+Eres un auditor técnico de arquitectura y generador de prompts visuales.
+Evalúa el render adjunto correspondiente al espacio con ID exacto: "{id_espacio}".
+
+1. Redacta en "prompt_imagen" una descripción clara y objetiva de lo que muestra el render (volumetría, niveles/alturas aparentes, iluminación/orientación perceptible, materiales, acabados, vegetación y elementos técnicos visibles), redactada de forma que permita llegar a una imagen arquitectónica similar.
+2. Compara ese "prompt_imagen" contra los mini-prompts/criterios guardados en las Plantillas 07, 08 y 09:
+{criterios_previos}
+
+3. Define "autorizada" como true o false:
+   - true ÚNICAMENTE si el prompt extraído de la imagen es suficientemente coherente y similar a los criterios guardados como para producir un resultado equivalente.
+   - false si contradice criterios relevantes, carece de congruencia o es demasiado ambiguo/incompleto para generar una imagen similar.
+
+Responde EXCLUSIVAMENTE con un JSON válido con esta estructura:
+{{
+  "autorizada": true,
+  "prompt_imagen": "...",
+  "coherencia_resumen": "Comparativo breve y directo entre el prompt del render y los criterios de 07, 08 y 09."
+}}
+"""
+    try:
+        response = client.models.generate_content(
+            model=modelo,
+            contents=[
+                types.Part.from_bytes(data=file_bytes, mime_type=mime_type or "image/png"),
+                prompt_auditoria,
+            ],
+        )
+        data = _parsear_respuesta_json_gemini(response.text or "")
+        return {
+            "autorizada": bool(data.get("autorizada", False)),
+            "prompt_imagen": str(data.get("prompt_imagen", "")).strip(),
+            "coherencia_resumen": str(data.get("coherencia_resumen", "")).strip(),
+            "error": "",
+        }
+    except Exception as exc:
+        return {
+            "autorizada": False,
+            "prompt_imagen": "",
+            "coherencia_resumen": f"Error al consultar la API de Gemini: {exc}",
+            "error": str(exc),
+        }
+
+def calcular_puntaje_plantilla_10(imagenes_autorizadas: int) -> tuple:
+    if imagenes_autorizadas > 10:
+        score_interno = 100.0
+    elif imagenes_autorizadas > 4:
+        score_interno = 80.0
+    else:
+        score_interno = 40.0
+    aporte_global_15 = round(score_interno * 0.15, 2)
+    return score_interno, aporte_global_15
 
 ZONAS_DIAGRAMA = {
     "publica":  ("Pública",     "#c9732a"),
@@ -433,7 +625,10 @@ def generar_pdf_reporte_bytes(res_data):
         ("AUDITORIA 04 - PROGRAMA ARQUITECTONICO", res_data["score_programa"], res_data["mensajes_programa"]),
         ("AUDITORIA 05 - ESTACIONAMIENTO", res_data["score_estacionamiento"], res_data["mensajes_estacionamiento"]),
         ("AUDITORIA 06 - MATRIZ DE FUNCIONAMIENTO", res_data["score_matriz"], res_data["mensajes_matriz"]),
+        ("AUDITORIA 07 - CONCEPTO Y VOLUMETRIA", res_data.get("score_concepto", 0.0), res_data.get("mensajes_concepto", [])),
         ("AUDITORIA 08 - CARACTERISTICAS TECNICAS", res_data["score_tecnicas"], res_data["mensajes_tecnicas"]),
+        ("AUDITORIA 09 - CATALOGO DE ESPECIFICACIONES", res_data.get("score_catalogo", 0.0), res_data.get("mensajes_catalogo", [])),
+        ("AUDITORIA 10 - VERIFICACION DE PROPUESTA (RENDERS)", res_data.get("score_verificacion_10", 0.0), res_data.get("mensajes_verificacion_10", [])),
     ]
 
     for titulo_sec, punt_sec, msgs_sec in secciones:
@@ -446,20 +641,16 @@ def generar_pdf_reporte_bytes(res_data):
                 txt_m = txt_m[92:]
             lineas_pdf.append("  " + txt_m)
 
-    # Paginación en páginas tamaño carta (612 x 792 pt)
     max_lineas_pag = 46
     paginas_lineas = [lineas_pdf[i:i + max_lineas_pag] for i in range(0, len(lineas_pdf), max_lineas_pag)]
     if not paginas_lineas:
         paginas_lineas = [["Reporte sin datos."]]
 
     objects = []
-    # Objeto 1: Catalog
     objects.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
-    # Objeto 2: Pages (se completa con Kids)
     page_obj_ids = []
     content_obj_ids = []
     next_id = 3
-    font_obj_id = None
 
     for _ in paginas_lineas:
         page_obj_ids.append(next_id)
@@ -520,11 +711,88 @@ def generar_pdf_reporte_bytes(res_data):
     )
     return pdf_out.getvalue()
 
+PARAMETROS_MINIMOS_07 = [
+    "Número de niveles",
+    "Alturas del edificio",
+    "Superficie del estacionamiento",
+    "Áreas verdes",
+]
+
+VALORES_EVASIVOS_07 = {
+    "n/a", "na", "n.a.", "n.a", "no aplica", "no_aplica", "noaplica",
+    "pendiente", "sin definir", "por definir", "ninguno", "ninguna",
+    "nada", "tbd", "s/d", "s.d.", "-", "--", "---", "na."
+}
+
+def evaluar_fila_mini_prompt_09(val_b, val_c, val_g):
+    raw_b = "" if val_b is None or (isinstance(val_b, float) and pd.isna(val_b)) else str(val_b).strip()
+    raw_c = "" if val_c is None or (isinstance(val_c, float) and pd.isna(val_c)) else str(val_c).strip()
+    raw_g = "" if val_g is None or (isinstance(val_g, float) and pd.isna(val_g)) else str(val_g).strip()
+
+    norm_b = normalizar_texto_clave(raw_b)
+    norm_c = normalizar_texto_clave(raw_c)
+    norm_g = normalizar_texto_clave(raw_g)
+
+    problemas = []
+    if not norm_b:
+        problemas.append("Columna B ('elemento_arquitectonico') vacía")
+    elif norm_b in VALORES_EVASIVOS_07 or re.fullmatch(r"[\W_]+", norm_b):
+        problemas.append(f"Columna B contiene valor prohibido o no válido ('{raw_b}')")
+
+    if not norm_c:
+        problemas.append("Columna C ('material_propuesto') vacía")
+    elif norm_c in VALORES_EVASIVOS_07 or re.fullmatch(r"[\W_]+", norm_c):
+        problemas.append(f"Columna C contiene valor prohibido o no válido ('{raw_c}')")
+
+    if not norm_g:
+        problemas.append("Columna G ('Id_espacio') vacía")
+    elif norm_g in VALORES_EVASIVOS_07 or re.fullmatch(r"[\W_]+", norm_g):
+        problemas.append(f"Columna G contiene valor prohibido o no válido ('{raw_g}')")
+
+    if problemas:
+        return False, None, "; ".join(problemas)
+
+    mini_prompt = f"Elemento arquitectónico (Col. B): {raw_b}. Material propuesto (Col. C): {raw_c}. Espacio (Col. G): {raw_g}."
+    return True, mini_prompt, ""
+
+def evaluar_fila_mini_prompt_07(val_b, val_e):
+    raw_b = "" if val_b is None or (isinstance(val_b, float) and pd.isna(val_b)) else str(val_b).strip()
+    raw_e = "" if val_e is None or (isinstance(val_e, float) and pd.isna(val_e)) else str(val_e).strip()
+
+    norm_b = normalizar_texto_clave(raw_b)
+    norm_e = normalizar_texto_clave(raw_e)
+
+    problemas = []
+    if not norm_b:
+        problemas.append("Columna B ('estrategia_formal') vacía")
+    elif norm_b in VALORES_EVASIVOS_07 or re.fullmatch(r"[\W_]+", norm_b):
+        problemas.append(f"Columna B contiene valor prohibido o no válido ('{raw_b}')")
+    elif len(norm_b) < 4:
+        problemas.append(f"Columna B demasiado breve para construir mini-prompt ('{raw_b}')")
+
+    if not norm_e:
+        problemas.append("Columna E ('intencion_volumetrica') vacía")
+    elif norm_e in VALORES_EVASIVOS_07 or re.fullmatch(r"[\W_]+", norm_e):
+        problemas.append(f"Columna E contiene valor prohibido o no válido ('{raw_e}')")
+    elif len(norm_e) < 4:
+        problemas.append(f"Columna E demasiado breve para construir mini-prompt ('{raw_e}')")
+
+    if problemas:
+        return False, None, "; ".join(problemas)
+
+    mini_prompt = f"Estrategia / parámetro (Col. B): {raw_b}. Intención volumétrica / resultado (Col. E): {raw_e}."
+    return True, mini_prompt, ""
+
 def ejecutar_motor_evaluacion():
     uploaded_files = st.session_state.entregables_guardados
     pdfs_guardados = st.session_state.pdfs_normativa_guardados
+    renders_guardados = st.session_state.renders_10_guardados
 
-    missing_files = [d for d in deliverables_config if d[0] not in uploaded_files]
+    entregables_cargados_keys = set(uploaded_files.keys())
+    if renders_guardados:
+        entregables_cargados_keys.add("10_verificacion_propuesta.xlsx")
+
+    missing_files = [d for d in deliverables_config if d[0] not in entregables_cargados_keys]
     is_complete = len(missing_files) == 0
     tipo_evaluacion = "Evaluación Final V2.0 🏆" if is_complete else "Evaluación Preliminar V2.0 🔍"
 
@@ -1155,10 +1423,143 @@ def ejecutar_motor_evaluacion():
         mensajes_matriz.append("❌ Entregable 06 no cargado. El archivo debe llamarse exactamente '06_matriz_funcionamientoV2.xlsx'.")
 
     # ==========================================
+    # EVALUACIÓN ENTREGABLE 07: CONCEPTO Y VOLUMETRÍA (V2.0)
+    # ==========================================
+    score_concepto = 0.0
+    mensajes_concepto = []
+    parametros_07_para_10 = []
+    filas_no_validas_07 = []
+
+    if "07_concepto_volumetria.xlsx" in uploaded_files:
+        df_07 = uploaded_files["07_concepto_volumetria.xlsx"]
+        expected_cols_07 = [
+            'concepto_generador',
+            'estrategia_formal',
+            'orientacion_principal',
+            'justificacion_bioclimatica',
+            'intencion_volumetrica'
+        ]
+        if list(df_07.columns) != expected_cols_07:
+            score_concepto = 0.0
+            mensajes_concepto.append(
+                "❌ Las columnas de '07_concepto_volumetria.xlsx' (hoja 'Datos') no coinciden exactamente con la estructura base. "
+                "Propuesta sin puntaje en este rubro (0 pts)."
+            )
+        else:
+            df_07_limpio = df_07.dropna(how="all")
+            if df_07_limpio.empty:
+                score_concepto = 0.0
+                mensajes_concepto.append("❌ El archivo '07_concepto_volumetria.xlsx' está vacío (0 pts). Corrige la carga.")
+            else:
+                mapa_minimos_07 = {normalizar_texto_clave(p).rstrip("."): p for p in PARAMETROS_MINIMOS_07}
+                resueltos_minimos_07 = set()
+                adicionales_validas_07 = []
+
+                for idx, row in df_07_limpio.iterrows():
+                    fila_num = idx + 2
+                    val_a = "" if pd.isna(row['concepto_generador']) else str(row['concepto_generador']).strip()
+                    val_b = row['estrategia_formal']
+                    val_c = "" if pd.isna(row['orientacion_principal']) else str(row['orientacion_principal']).strip()
+                    val_d = "" if pd.isna(row['justificacion_bioclimatica']) else str(row['justificacion_bioclimatica']).strip()
+                    val_e = row['intencion_volumetrica']
+
+                    es_valida, mini_prompt, motivo = evaluar_fila_mini_prompt_07(val_b, val_e)
+                    if not es_valida:
+                        filas_no_validas_07.append({
+                            "fila": fila_num,
+                            "col_b": "" if pd.isna(val_b) else str(val_b).strip(),
+                            "col_e": "" if pd.isna(val_e) else str(val_e).strip(),
+                            "motivo": motivo
+                        })
+                        continue
+
+                    b_limpio = str(val_b).strip()
+                    e_limpio = str(val_e).strip()
+                    b_clave = normalizar_texto_clave(b_limpio).rstrip(".")
+
+                    if b_clave in mapa_minimos_07:
+                        param_oficial = mapa_minimos_07[b_clave]
+                        es_nuevo_minimo = param_oficial not in resueltos_minimos_07
+                        resueltos_minimos_07.add(param_oficial)
+                        registro_07 = {
+                            "fila": fila_num,
+                            "categoria": "Parámetro mínimo obligatorio",
+                            "parametro_o_eje": param_oficial,
+                            "estrategia_formal_b": b_limpio,
+                            "intencion_volumetrica_e": e_limpio,
+                            "concepto_generador_a": val_a,
+                            "orientacion_principal_c": val_c,
+                            "justificacion_bioclimatica_d": val_d,
+                            "mini_prompt": mini_prompt,
+                            "es_nuevo_minimo": es_nuevo_minimo,
+                        }
+                        parametros_07_para_10.append(registro_07)
+                    else:
+                        registro_07 = {
+                            "fila": fila_num,
+                            "categoria": "Propuesta volumétrica/conceptual/diseño adicional",
+                            "parametro_o_eje": b_limpio,
+                            "estrategia_formal_b": b_limpio,
+                            "intencion_volumetrica_e": e_limpio,
+                            "concepto_generador_a": val_a,
+                            "orientacion_principal_c": val_c,
+                            "justificacion_bioclimatica_d": val_d,
+                            "mini_prompt": mini_prompt,
+                            "es_nuevo_minimo": False,
+                        }
+                        adicionales_validas_07.append(registro_07)
+                        parametros_07_para_10.append(registro_07)
+
+                pts_minimos_07 = len(resueltos_minimos_07) * 15.0
+                pts_adicionales_07 = min(len(adicionales_validas_07) * 10.0, 40.0)
+                score_concepto = min(pts_minimos_07 + pts_adicionales_07, 100.0)
+
+                mensajes_concepto.append(
+                    f"📌 Parámetros mínimos resueltos: {len(resueltos_minimos_07)}/4 "
+                    f"(+{pts_minimos_07:.0f}/60 pts a 15 pts c/u)."
+                )
+                faltantes_min_07 = [p for p in PARAMETROS_MINIMOS_07 if p not in resueltos_minimos_07]
+                if faltantes_min_07:
+                    mensajes_concepto.append(
+                        "⚠️ No se rechaza la propuesta, pero te hicieron falta resolver los siguientes parámetros mínimos "
+                        "(copia y pega el nombre exacto en la Columna B 'estrategia_formal' y completa Columna E 'intencion_volumetrica' para acumular más puntos):"
+                    )
+                    for p_faltante in faltantes_min_07:
+                        mensajes_concepto.append(f"   • Falta resolver: `{p_faltante}`")
+                else:
+                    mensajes_concepto.append("✅ Se resolvieron los 4 parámetros mínimos obligatorios (+60 pts).")
+
+                mensajes_concepto.append(
+                    f"🎨 Propuestas volumétricas/conceptuales/de diseño adicionales válidas: {len(adicionales_validas_07)} "
+                    f"(+{pts_adicionales_07:.0f}/40 pts a 10 pts c/u, tope en 4 propuestas = 40 pts)."
+                )
+
+                if filas_no_validas_07:
+                    mensajes_concepto.append(
+                        f"⚠️ Se detectaron {len(filas_no_validas_07)} fila(s) que NO cumplen con la validación del mini-prompt (Col. B + Col. E) "
+                        "y NO se guardan para la Plantilla 10. Te invitamos a corregirlas:"
+                    )
+                    for fn_07 in filas_no_validas_07:
+                        mensajes_concepto.append(f"   • Fila {fn_07['fila']}: {fn_07['motivo']}.")
+
+                mensajes_concepto.append(
+                    f"💾 Parámetros válidos extraídos y guardados en sesión para la revisión de la Plantilla 10: {len(parametros_07_para_10)}."
+                )
+
+        st.session_state["parametros_07_para_10"] = parametros_07_para_10
+        st.session_state["filas_no_validas_07"] = filas_no_validas_07
+    else:
+        score_concepto = 0.0
+        mensajes_concepto.append("❌ Entregable 07 no cargado. El archivo debe llamarse exactamente '07_concepto_volumetria.xlsx'.")
+        st.session_state["parametros_07_para_10"] = []
+        st.session_state["filas_no_validas_07"] = []
+
+    # ==========================================
     # EVALUACIÓN 08: CARACTERÍSTICAS TÉCNICAS
     # ==========================================
     score_tecnicas = 0.0
     mensajes_tecnicas = []
+    parametros_08_para_10 = []
 
     if "08_caracteristicas_tecnicas.xlsx" in uploaded_files:
         df_tec = uploaded_files["08_caracteristicas_tecnicas.xlsx"]
@@ -1167,9 +1568,11 @@ def ejecutar_motor_evaluacion():
         if list(df_tec.columns) != expected_cols_8:
             score_tecnicas = 0.0
             mensajes_tecnicas.append("❌ Las columnas de Características Técnicas no coinciden exactamente con la estructura base. Propuesta rechazada (0 pts).")
+            st.session_state["parametros_08_para_10"] = []
         elif df_tec.empty:
             score_tecnicas = 0.0
             mensajes_tecnicas.append("❌ El archivo de Características Técnicas está vacío (0 pts).")
+            st.session_state["parametros_08_para_10"] = []
         else:
             categorias_requeridas = {'estructural', 'hidraulica', 'sanitaria', 'electrica', 'sustentabilidad'}
             df_tec['cat_norm'] = df_tec['categoria_tecnica'].dropna().astype(str).str.strip().str.lower()
@@ -1196,9 +1599,225 @@ def ejecutar_motor_evaluacion():
 
             score_tecnicas += puntos_adicionales_tec
             score_tecnicas = min(score_tecnicas, 100.0)
+
+            for idx_t, r_t in df_tec.iterrows():
+                cat_t = "" if pd.isna(r_t['categoria_tecnica']) else str(r_t['categoria_tecnica']).strip()
+                desc_t = "" if pd.isna(r_t['descripcion_propuesta']) else str(r_t['descripcion_propuesta']).strip()
+                esp_t = "" if pd.isna(r_t['especificacion_tecnica']) else str(r_t['especificacion_tecnica']).strip()
+                if desc_t or esp_t:
+                    parametros_08_para_10.append({
+                        "fila": idx_t + 2,
+                        "categoria_tecnica": cat_t,
+                        "parametro_o_eje": cat_t or "Característica técnica",
+                        "mini_prompt": f"Categoría: {cat_t}. Propuesta: {desc_t}. Especificación técnica: {esp_t}.".strip()
+                    })
+            st.session_state["parametros_08_para_10"] = parametros_08_para_10
     else:
         score_tecnicas = 0.0
         mensajes_tecnicas.append("❌ Entregable 08 no cargado.")
+        st.session_state["parametros_08_para_10"] = []
+
+    # ==========================================
+    # EVALUACIÓN 09: CATÁLOGO DE ESPECIFICACIONES
+    # ==========================================
+    score_catalogo = 0.0
+    mensajes_catalogo = []
+    parametros_09_para_10 = []
+    filas_no_validas_09 = []
+
+    if "09_catalogo_especificaciones.xlsx" in uploaded_files:
+        df_cat = uploaded_files["09_catalogo_especificaciones.xlsx"]
+        expected_cols_9 = [
+            'sistema_constructivo',
+            'elemento_arquitectonico',
+            'material_propuesto',
+            'acabado',
+            'colorimetria_hex',
+            'vegetal_especie',
+            'Id_espacio'
+        ]
+
+        if len(df_cat.columns) != len(expected_cols_9) or list(df_cat.columns) != expected_cols_9:
+            score_catalogo = 0.0
+            mensajes_catalogo.append(
+                "❌ Carga rechazada (0 pts): El archivo o la estructura/cantidad de columnas de '09_catalogo_especificaciones.xlsx' "
+                "no coincide exactamente con el archivo autorizado. Por favor cárgalo de manera adecuada."
+            )
+            st.session_state["parametros_09_para_10"] = []
+            st.session_state["filas_no_validas_09"] = []
+        elif df_cat.dropna(how="all").empty:
+            score_catalogo = 0.0
+            mensajes_catalogo.append("❌ Carga rechazada (0 pts): El archivo '09_catalogo_especificaciones.xlsx' está vacío. Por favor cárgalo de manera adecuada.")
+            st.session_state["parametros_09_para_10"] = []
+            st.session_state["filas_no_validas_09"] = []
+        else:
+            df_cat_limpio = df_cat.dropna(how="all")
+            materiales_unicos = set()
+
+            for idx, row in df_cat_limpio.iterrows():
+                fila_num = idx + 2
+                val_a = "" if pd.isna(row['sistema_constructivo']) else str(row['sistema_constructivo']).strip()
+                val_b = row['elemento_arquitectonico']
+                val_c = row['material_propuesto']
+                val_d = "" if pd.isna(row['acabado']) else str(row['acabado']).strip()
+                val_e = "" if pd.isna(row['colorimetria_hex']) else str(row['colorimetria_hex']).strip()
+                val_f = "" if pd.isna(row['vegetal_especie']) else str(row['vegetal_especie']).strip()
+                val_g = row['Id_espacio']
+
+                c_txt = "" if pd.isna(val_c) else str(val_c).strip()
+                c_norm = normalizar_texto_clave(c_txt)
+                if c_norm and c_norm not in VALORES_EVASIVOS_07 and not re.fullmatch(r"[\W_]+", c_norm):
+                    materiales_unicos.add(c_norm)
+
+                es_valida, mini_prompt, motivo = evaluar_fila_mini_prompt_09(val_b, val_c, val_g)
+                if not es_valida:
+                    filas_no_validas_09.append({
+                        "fila": fila_num,
+                        "col_b_elemento": "" if pd.isna(val_b) else str(val_b).strip(),
+                        "col_c_material": c_txt,
+                        "col_g_id_espacio": "" if pd.isna(val_g) else str(val_g).strip(),
+                        "motivo": motivo,
+                    })
+                    continue
+
+                parametros_09_para_10.append({
+                    "fila": fila_num,
+                    "sistema_constructivo_a": val_a,
+                    "elemento_arquitectonico_b": str(val_b).strip(),
+                    "material_propuesto_c": c_txt,
+                    "acabado_d": val_d,
+                    "colorimetria_hex_e": val_e,
+                    "vegetal_especie_f": val_f,
+                    "id_espacio_g": str(val_g).strip(),
+                    "mini_prompt": mini_prompt,
+                })
+
+            num_mat = len(materiales_unicos)
+            if num_mat < 4:
+                score_catalogo = 20.0
+                mensajes_catalogo.append(f"⚠️ Se detectaron {num_mat} material(es) diferente(s) (< 4): calificación de 20 pts.")
+            elif num_mat <= 6:
+                score_catalogo = 50.0
+                mensajes_catalogo.append(f"✅ Se detectaron {num_mat} materiales diferentes (4 a 6): calificación de 50 pts.")
+            elif num_mat < 8:
+                score_catalogo = 80.0
+                mensajes_catalogo.append(f"✅ Se detectaron {num_mat} materiales diferentes (7 materiales): calificación de 80 pts.")
+            else:
+                score_catalogo = 100.0
+                mensajes_catalogo.append(f"⭐ Se detectaron {num_mat} materiales diferentes (>= 8): calificación máxima de 100 pts (tope 100 pts).")
+
+            if filas_no_validas_09:
+                mensajes_catalogo.append(
+                    f"⚠️ Se detectaron {len(filas_no_validas_09)} fila(s) que NO cumplen con la validación del mini-prompt (Col. B + Col. C + Col. G) "
+                    "y NO se guardan para la Plantilla 10. Te invitamos a corregirlas:"
+                )
+                for fn_09 in filas_no_validas_09:
+                    mensajes_catalogo.append(f"   • Fila {fn_09['fila']}: {fn_09['motivo']}.")
+
+            mensajes_catalogo.append(
+                f"💾 Especificaciones válidas extraídas y guardadas en sesión para la Plantilla 10 (Col. B + Col. C + Col. G): {len(parametros_09_para_10)}."
+            )
+
+            st.session_state["parametros_09_para_10"] = parametros_09_para_10
+            st.session_state["filas_no_validas_09"] = filas_no_validas_09
+    else:
+        score_catalogo = 0.0
+        mensajes_catalogo.append("❌ Entregable 09 no cargado. El archivo debe llamarse exactamente '09_catalogo_especificaciones.xlsx'.")
+        st.session_state["parametros_09_para_10"] = []
+        st.session_state["filas_no_validas_09"] = []
+
+    # ==========================================
+    # EVALUACIÓN 10: VERIFICACIÓN DE PROPUESTA (RENDERS MÚLTIPLES)
+    # ==========================================
+    score_verificacion_10 = 0.0
+    aporte_global_10 = 0.0
+    mensajes_verificacion_10 = []
+    registros_renders_10 = []
+    total_renders_autorizados_10 = 0
+
+    df_prog_actual = uploaded_files.get("04_programa_arquitectonico.xlsx")
+    ids_exactos_04 = _extraer_ids_exactos_programa_04(df_prog_actual)
+
+    if renders_guardados:
+        if not ids_exactos_04:
+            mensajes_verificacion_10.append(
+                "⚠️ No se encontró el catálogo de `id_espacio` en el Programa Arquitectónico (`04_programa_arquitectonico.xlsx`). "
+                "Carga primero la Plantilla 04 para validar los nombres exactos de los archivos de renders."
+            )
+
+        for img_item in renders_guardados:
+            nombre_archivo = img_item["name"]
+            id_detectado = img_item["stem"]
+            id_coincidente = id_detectado in ids_exactos_04
+
+            if not id_coincidente:
+                reg = {
+                    "archivo": nombre_archivo,
+                    "id_espacio": id_detectado,
+                    "id_coincidente": False,
+                    "autorizada": False,
+                    "prompt_imagen": "",
+                    "coherencia_resumen": (
+                        f"El nombre '{id_detectado}' no coincide exactamente con ningún `id_espacio` del Programa Arquitectónico. "
+                        "Revisa y corrige el nombre del archivo o el ID registrado."
+                    ),
+                }
+                registros_renders_10.append(reg)
+                mensajes_verificacion_10.append(
+                    f"⚠️ Render '{nombre_archivo}': el ID '{id_detectado}' no coincide exactamente con el Programa Arquitectónico. "
+                    "Te invitamos a revisar y corregir el nombre del archivo."
+                )
+                continue
+
+            criterios_txt = _formatear_criterios_07_08_09(id_detectado)
+            cache_key = f"{nombre_archivo}::{len(img_item['bytes'])}::{hash(criterios_txt)}"
+
+            if cache_key in st.session_state.auditoria_10_cache:
+                aud_res = st.session_state.auditoria_10_cache[cache_key]
+            else:
+                aud_res = auditar_render_con_gemini(
+                    file_bytes=img_item["bytes"],
+                    mime_type=img_item["mime"],
+                    id_espacio=id_detectado,
+                    criterios_previos=criterios_txt,
+                )
+                st.session_state.auditoria_10_cache[cache_key] = aud_res
+
+            es_aut = bool(aud_res.get("autorizada", False))
+            if es_aut:
+                total_renders_autorizados_10 += 1
+
+            reg = {
+                "archivo": nombre_archivo,
+                "id_espacio": id_detectado,
+                "id_coincidente": True,
+                "autorizada": es_aut,
+                "prompt_imagen": aud_res.get("prompt_imagen", ""),
+                "coherencia_resumen": aud_res.get("coherencia_resumen", ""),
+            }
+            registros_renders_10.append(reg)
+
+            if es_aut:
+                mensajes_verificacion_10.append(
+                    f"✅ Render '{nombre_archivo}' (ID exacto: `{id_detectado}`): AUTORIZADO (coherente con los criterios guardados de 07, 08 y 09)."
+                )
+            else:
+                mensajes_verificacion_10.append(
+                    f"❌ Render '{nombre_archivo}' (ID exacto: `{id_detectado}`): NO AUTORIZADO — {reg['coherencia_resumen']}"
+                )
+
+        score_verificacion_10, aporte_global_10 = calcular_puntaje_plantilla_10(total_renders_autorizados_10)
+        mensajes_verificacion_10.append(
+            f"📊 Imágenes autorizadas: {total_renders_autorizados_10} de {len(registros_renders_10)} cargada(s) "
+            f"-> Calificación interna Plantilla 10: {score_verificacion_10:.0f}/100 "
+            f"(Aporte al 15% global: {aporte_global_10:.2f} pts)."
+        )
+    else:
+        score_verificacion_10 = 0.0
+        aporte_global_10 = 0.0
+        mensajes_verificacion_10.append(
+            "❌ Entregable 10 sin renders cargados. Sube imágenes cuyo nombre (sin extensión) coincida exactamente con el `id_espacio` de la Plantilla 04."
+        )
 
     # ==========================================
     # CÁLCULO GENERAL DE PONDERACIÓN V2.0
@@ -1210,43 +1829,46 @@ def ejecutar_motor_evaluacion():
     for filename, label, weight in deliverables_config:
         if filename == "01_normativa.xlsx":
             sec_score = score_normativa
-            estado_txt = "Evaluado (V2.0)"
+            estado_txt = "Evaluado (V2.0)" if filename in entregables_cargados_keys else "Pendiente de Carga"
         elif filename == "02_terreno_cos_cus.xlsx":
             sec_score = score_terreno
-            estado_txt = "Evaluado (V2.0)"
+            estado_txt = "Evaluado (V2.0)" if filename in entregables_cargados_keys else "Pendiente de Carga"
         elif filename == "03_analisis_usuario.xlsx":
             sec_score = score_usuario
-            estado_txt = "Evaluado (V2.0)"
+            estado_txt = "Evaluado (V2.0)" if filename in entregables_cargados_keys else "Pendiente de Carga"
         elif filename == "04_programa_arquitectonico.xlsx":
             sec_score = score_programa
-            estado_txt = "Evaluado (V2.0)"
+            estado_txt = "Evaluado (V2.0)" if filename in entregables_cargados_keys else "Pendiente de Carga"
         elif filename == "05_estacionamiento.xlsx":
             sec_score = score_estacionamiento
-            estado_txt = "Evaluado (V2.0)" if filename in uploaded_files else "Pendiente de Carga"
+            estado_txt = "Evaluado (V2.0)" if filename in entregables_cargados_keys else "Pendiente de Carga"
         elif filename == "06_matriz_funcionamientoV2.xlsx":
             sec_score = score_matriz
-            estado_txt = "Evaluado (V2.2)" if filename in uploaded_files else "Pendiente de Carga"
-        elif filename == "07_concepto_volumetria.xlsx" and filename in uploaded_files:
-            sec_score = 90.0
-            estado_txt = "Evaluado (Estándar)"
+            estado_txt = "Evaluado (V2.2)" if filename in entregables_cargados_keys else "Pendiente de Carga"
+        elif filename == "07_concepto_volumetria.xlsx":
+            sec_score = score_concepto
+            estado_txt = "Evaluado (V2.0)" if filename in entregables_cargados_keys else "Pendiente de Carga"
         elif filename == "08_caracteristicas_tecnicas.xlsx":
             sec_score = score_tecnicas
-            estado_txt = "Evaluado (V2.0)"
-        elif filename in uploaded_files:
-            sec_score = 85.0
-            estado_txt = "Cargado (Pendiente V2.0)"
+            estado_txt = "Evaluado (V2.0)" if filename in entregables_cargados_keys else "Pendiente de Carga"
+        elif filename == "09_catalogo_especificaciones.xlsx":
+            sec_score = score_catalogo
+            estado_txt = "Evaluado (V2.0)" if filename in entregables_cargados_keys else "Pendiente de Carga"
+        elif filename == "10_verificacion_propuesta.xlsx":
+            sec_score = score_verificacion_10
+            estado_txt = "Evaluado con IA (V2.0)" if filename in entregables_cargados_keys else "Pendiente de Carga"
         else:
             sec_score = 0.0
             estado_txt = "Pendiente de Carga"
 
-        if filename in uploaded_files:
+        if filename in entregables_cargados_keys:
             score_total += sec_score * (weight / 100.0)
             peso_cargado_total += weight
             detalles_puntuacion.append((label, weight, sec_score, estado_txt))
         else:
             detalles_puntuacion.append((label, weight, 0.0, estado_txt))
 
-    calificacion_final = score_total if is_complete else (score_total / (peso_cargado_total / 100.0) if peso_cargado_total > 0 else 0)
+    calificacion_final = score_total
     fecha_hora_gen = datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
 
     return {
@@ -1275,8 +1897,22 @@ def ejecutar_motor_evaluacion():
         "mensajes_matriz": mensajes_matriz,
         "espacios_06_visual": espacios_06_visual,
         "relaciones_06_visual": relaciones_06_visual,
+        "score_concepto": score_concepto,
+        "mensajes_concepto": mensajes_concepto,
+        "parametros_07_para_10": parametros_07_para_10,
+        "filas_no_validas_07": filas_no_validas_07,
         "score_tecnicas": score_tecnicas,
         "mensajes_tecnicas": mensajes_tecnicas,
+        "parametros_08_para_10": parametros_08_para_10,
+        "score_catalogo": score_catalogo,
+        "mensajes_catalogo": mensajes_catalogo,
+        "parametros_09_para_10": parametros_09_para_10,
+        "filas_no_validas_09": filas_no_validas_09,
+        "score_verificacion_10": score_verificacion_10,
+        "aporte_global_10": aporte_global_10,
+        "mensajes_verificacion_10": mensajes_verificacion_10,
+        "registros_renders_10": registros_renders_10,
+        "total_renders_autorizados_10": total_renders_autorizados_10,
     }
 
 if st.sidebar.button("🚀 Ejecutar Evaluación V2.0", type="primary"):
@@ -1304,8 +1940,21 @@ if st.session_state.evaluacion_activa and st.session_state.resultado_evaluacion 
     mensajes_matriz = res["mensajes_matriz"]
     espacios_06_visual = res["espacios_06_visual"]
     relaciones_06_visual = res["relaciones_06_visual"]
+    score_concepto = res["score_concepto"]
+    mensajes_concepto = res["mensajes_concepto"]
+    parametros_07_para_10 = res.get("parametros_07_para_10", [])
+    filas_no_validas_07 = res.get("filas_no_validas_07", [])
     score_tecnicas = res["score_tecnicas"]
     mensajes_tecnicas = res["mensajes_tecnicas"]
+    score_catalogo = res.get("score_catalogo", 0.0)
+    mensajes_catalogo = res.get("mensajes_catalogo", [])
+    parametros_09_para_10 = res.get("parametros_09_para_10", [])
+    filas_no_validas_09 = res.get("filas_no_validas_09", [])
+    score_verificacion_10 = res.get("score_verificacion_10", 0.0)
+    aporte_global_10 = res.get("aporte_global_10", 0.0)
+    mensajes_verificacion_10 = res.get("mensajes_verificacion_10", [])
+    registros_renders_10 = res.get("registros_renders_10", [])
+    total_renders_autorizados_10 = res.get("total_renders_autorizados_10", 0)
 
     st.markdown(f"## Estado del Dictamen: **{tipo_evaluacion}**")
     
@@ -1331,7 +1980,6 @@ if st.session_state.evaluacion_activa and st.session_state.resultado_evaluacion 
         else:
             st.success("😃 ¡Excelente desempeño! Alta congruencia técnica.")
 
-    # Botón de Imprimir / Descargar Reporte en PDF (conserva intacto todo lo cargado)
     pdf_bytes = generar_pdf_reporte_bytes(res)
     nombre_pdf_descarga = f"reporte_evaluacion_V2_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
     col_imp1, col_imp2 = st.columns([2, 3])
@@ -1349,7 +1997,7 @@ if st.session_state.evaluacion_activa and st.session_state.resultado_evaluacion 
 
     st.markdown("---")
 
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab_07, tab8, tab9, tab10 = st.tabs([
         "📊 Puntuación V2.0", 
         "📏 Auditoría 01 (Normativa)", 
         "📐 Auditoría 02 (Terreno)", 
@@ -1357,7 +2005,10 @@ if st.session_state.evaluacion_activa and st.session_state.resultado_evaluacion 
         "🏢 Auditoría 04 (Programa)",
         "🅿️ Auditoría 05 (Estacionamiento)",
         "🔗 Auditoría 06 (Funcionamiento)",
-        "⚙️ Auditoría 08 (Técnicas)"
+        "🏛️ Auditoría 07 (Concepto)",
+        "⚙️ Auditoría 08 (Técnicas)",
+        "🧱 Auditoría 09 (Catálogo)",
+        "🖼️ Auditoría 10 (Renders)"
     ])
     
     with tab1:
@@ -1445,10 +2096,105 @@ if st.session_state.evaluacion_activa and st.session_state.resultado_evaluacion 
                         key="dl_png_06_1080"
                     )
 
+    with tab_07:
+        st.subheader("Auditoría Detallada - Entregable 07: Concepto y Volumetría")
+        st.metric("Calificación Sección 07", f"{score_concepto:,.1f} / 100")
+        for msg in mensajes_concepto:
+            st.write(msg)
+
+        if filas_no_validas_07:
+            st.markdown("---")
+            st.markdown("### 🛠️ Filas que no cumplen la validación del mini-prompt (Invitación a corregir)")
+            st.caption("Estas filas no se guardan para la Plantilla 10 hasta que las columnas B y E contengan información válida sin vacíos ni N/A / No aplica.")
+            df_inv_07 = pd.DataFrame(filas_no_validas_07)
+            st.dataframe(df_inv_07, use_container_width=True)
+
+        if parametros_07_para_10:
+            st.markdown("---")
+            st.markdown("### 💾 Parámetros Extraídos y Guardados para la Plantilla 10 (Col. B + Col. E)")
+            st.caption("Solo se conservan las filas que cumplieron la validación del mini-prompt.")
+            df_p10_07 = pd.DataFrame([
+                {
+                    "Fila": r["fila"],
+                    "Clasificación": r["categoria"],
+                    "Parámetro / Eje": r["parametro_o_eje"],
+                    "Col. B (estrategia_formal)": r["estrategia_formal_b"],
+                    "Col. E (intencion_volumetrica)": r["intencion_volumetrica_e"],
+                    "Mini-prompt generado": r["mini_prompt"],
+                }
+                for r in parametros_07_para_10
+            ])
+            st.dataframe(df_p10_07, use_container_width=True)
+
     with tab8:
         st.subheader("Auditoría Detallada - Entregable 08: Características Técnicas")
         st.metric("Calificación Sección 08", f"{score_tecnicas:,.1f} / 100")
         for msg in mensajes_tecnicas:
             st.write(msg)
+
+    with tab9:
+        st.subheader("Auditoría Detallada - Entregable 09: Catálogo de Especificaciones")
+        st.metric("Calificación Sección 09", f"{score_catalogo:,.1f} / 100")
+        for msg in mensajes_catalogo:
+            st.write(msg)
+
+        if filas_no_validas_09:
+            st.markdown("---")
+            st.markdown("### 🛠️ Filas que no cumplen la validación del mini-prompt (Invitación a corregir)")
+            st.caption("Estas filas no se guardan para la Plantilla 10 hasta que las columnas B, C y G contengan información válida sin vacíos ni N/A / No aplica.")
+            st.dataframe(pd.DataFrame(filas_no_validas_09), use_container_width=True)
+
+        if parametros_09_para_10:
+            st.markdown("---")
+            st.markdown("### 💾 Especificaciones Guardadas para la Plantilla 10 (Col. B + Col. C + Col. G)")
+            st.caption("Almacenadas para su posterior revisión en la Plantilla 10.")
+            st.dataframe(
+                pd.DataFrame([
+                    {
+                        "Fila": r["fila"],
+                        "Col. B (elemento_arquitectonico)": r["elemento_arquitectonico_b"],
+                        "Col. C (material_propuesto)": r["material_propuesto_c"],
+                        "Col. G (Id_espacio)": r["id_espacio_g"],
+                        "Mini-prompt generado": r["mini_prompt"],
+                    }
+                    for r in parametros_09_para_10
+                ]),
+                use_container_width=True
+            )
+
+    with tab10:
+        st.subheader("Auditoría Detallada - Entregable 10: Verificación de Propuesta mediante Renders")
+        st.caption(
+            "Escala interna de la Plantilla 10 (peso 15% en el motor): "
+            "≤ 4 imágenes autorizadas = 40 pts (6.0 pts globales) | "
+            "5 a 10 imágenes autorizadas = 80 pts (12.0 pts globales) | "
+            "> 10 imágenes autorizadas = 100 pts (15.0 pts globales)."
+        )
+        m10_1, m10_2, m10_3 = st.columns(3)
+        m10_1.metric("Imágenes Autorizadas", f"{total_renders_autorizados_10} / {len(registros_renders_10)}")
+        m10_2.metric("Calificación Plantilla 10", f"{score_verificacion_10:,.0f} / 100")
+        m10_3.metric("Aporte al Motor (15%)", f"{aporte_global_10:,.2f} / 15.00 pts")
+
+        for msg in mensajes_verificacion_10:
+            st.write(msg)
+
+        if registros_renders_10:
+            st.markdown("---")
+            st.markdown("### 📋 Comparativo de Renders y Coherencia de Prompts (07, 08 y 09)")
+            st.dataframe(
+                pd.DataFrame([
+                    {
+                        "Archivo": r["archivo"],
+                        "ID Espacio": r["id_espacio"],
+                        "ID Exacto en P04": "✅ Sí" if r["id_coincidente"] else "❌ No (Revisar y corregir)",
+                        "Estado": "✅ Autorizada" if r["autorizada"] else "❌ No autorizada",
+                        "Comparativo / Dictamen": r["coherencia_resumen"],
+                        "Prompt Extraído del Render": r["prompt_imagen"],
+                    }
+                    for r in registros_renders_10
+                ]),
+                use_container_width=True,
+            )
+
 else:
     st.info("👈 Llena los datos generales, carga tus archivos de forma escalonada en la barra lateral y haz clic en **Ejecutar Evaluación V2.0**.")
