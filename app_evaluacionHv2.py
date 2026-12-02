@@ -1561,57 +1561,152 @@ def ejecutar_motor_evaluacion():
     mensajes_tecnicas = []
     parametros_08_para_10 = []
 
+    def _limpiar_08(val):
+        if val is None or (isinstance(val, float) and pd.isna(val)):
+            return ""
+        txt = re.sub(r"\s+", " ", str(val).strip()).strip()
+        return "" if txt.lower() == "nan" else txt
+
+    def _norm_08(val):
+        txt = _limpiar_08(val).lower()
+        sin_tildes = "".join(
+            c for c in unicodedata.normalize("NFD", txt)
+            if unicodedata.category(c) != "Mn"
+        )
+        return re.sub(r"\s+", " ", sin_tildes).strip()
+
+    def _es_valido_08(val):
+        norm = _norm_08(val)
+        if not norm:
+            return False
+        evasivos = {
+            "n/a", "na", "n.a.", "n.a", "no aplica", "no_aplica", "noaplica",
+            "pendiente", "sin definir", "por definir", "ninguno", "ninguna",
+            "nada", "tbd", "s/d", "s.d.", "-", "--", "---", "na."
+        }
+        if norm in evasivos or re.fullmatch(r"[\W_]+", norm):
+            return False
+        return True
+
     if "08_caracteristicas_tecnicas.xlsx" in uploaded_files:
-        df_tec = uploaded_files["08_caracteristicas_tecnicas.xlsx"]
-        expected_cols_8 = ['id_caracteristica', 'categoria_tecnica', 'descripcion_propuesta', 'especificacion_tecnica', 'norma_referencia']
+        df_tec_raw = uploaded_files["08_caracteristicas_tecnicas.xlsx"]
+        df_tec = df_tec_raw.copy()
+        df_tec = df_tec.loc[:, ~df_tec.columns.astype(str).str.contains(r"^Unnamed", case=False, regex=True)]
+        df_tec.columns = [
+            re.sub(r"\s+", "_", _norm_08(c)).strip("_")
+            for c in df_tec.columns
+        ]
+        expected_cols_8 = [
+            'categoria_tecnica',
+            'sistema_propuesto',
+            'condicionante_morfologica',
+            'espacio_afectado_id'
+        ]
 
         if list(df_tec.columns) != expected_cols_8:
             score_tecnicas = 0.0
-            mensajes_tecnicas.append("❌ Las columnas de Características Técnicas no coinciden exactamente con la estructura base. Propuesta rechazada (0 pts).")
+            mensajes_tecnicas.append(
+                "❌ Las columnas de '08_caracteristicas_tecnicas.xlsx' no coinciden con las 4 columnas esperadas "
+                "('categoria_tecnica', 'sistema_propuesto', 'condicionante_morfologica', 'espacio_afectado_id'). Propuesta rechazada (0 pts)."
+            )
             st.session_state["parametros_08_para_10"] = []
-        elif df_tec.empty:
+        elif df_tec.dropna(how="all").empty:
             score_tecnicas = 0.0
             mensajes_tecnicas.append("❌ El archivo de Características Técnicas está vacío (0 pts).")
             st.session_state["parametros_08_para_10"] = []
         else:
-            categorias_requeridas = {'estructural', 'hidraulica', 'sanitaria', 'electrica', 'sustentabilidad'}
-            df_tec['cat_norm'] = df_tec['categoria_tecnica'].dropna().astype(str).str.strip().str.lower()
-            cats_presentes = set(df_tec['cat_norm'].unique())
-            cats_validas_presentes = cats_presentes.intersection(categorias_requeridas)
-            
-            puntos_base_tec = len(cats_validas_presentes) * 10.0
-            score_tecnicas += puntos_base_tec
-            mensajes_tecnicas.append(f"✅ Categorías técnicas presentes ({len(cats_validas_presentes)}/5): +{puntos_base_tec} pts base.")
-            
-            faltantes_tec = categorias_requeridas - cats_validas_presentes
-            if faltantes_tec:
-                mensajes_tecnicas.append(f"⚠️ Faltan las siguientes categorías obligatorias (-10 pts c/u): {list(faltantes_tec)}.")
+            categorias_requeridas = ['estructural', 'hidraulica', 'sanitaria', 'electrica', 'sustentabilidad']
+            set_requeridas = set(categorias_requeridas)
 
-            conteo_cat = df_tec['cat_norm'].value_counts()
-            puntos_adicionales_tec = 0.0
-            for cat in categorias_requeridas:
-                num_prop = conteo_cat.get(cat, 0)
-                if num_prop >= 3:
-                    puntos_adicionales_tec += 10.0
-                    mensajes_tecnicas.append(f"⭐ Categoría '{cat}' cuenta con {num_prop} propuestas (>= 3): +10 pts adicionales.")
-                else:
-                    mensajes_tecnicas.append(f"ℹ️ Categoría '{cat}' cuenta con {num_prop} propuesta(s) (< 3): 0 pts adicionales.")
-
-            score_tecnicas += puntos_adicionales_tec
-            score_tecnicas = min(score_tecnicas, 100.0)
+            filas_validas_08 = []
+            filas_descartadas_08 = 0
 
             for idx_t, r_t in df_tec.iterrows():
-                cat_t = "" if pd.isna(r_t['categoria_tecnica']) else str(r_t['categoria_tecnica']).strip()
-                desc_t = "" if pd.isna(r_t['descripcion_propuesta']) else str(r_t['descripcion_propuesta']).strip()
-                esp_t = "" if pd.isna(r_t['especificacion_tecnica']) else str(r_t['especificacion_tecnica']).strip()
-                if desc_t or esp_t:
+                if r_t.isna().all():
+                    continue
+
+                cat_limpia = _limpiar_08(r_t['categoria_tecnica'])
+                cat_norm = _norm_08(cat_limpia)
+                sis_limpio = _limpiar_08(r_t['sistema_propuesto'])
+                cond_limpia = _limpiar_08(r_t['condicionante_morfologica'])
+                esp_limpio = _limpiar_08(r_t['espacio_afectado_id'])
+
+                tiene_cat_valida = _es_valido_08(cat_limpia) and (cat_norm in set_requeridas)
+                tiene_propuesta_valida = (
+                    _es_valido_08(sis_limpio)
+                    or _es_valido_08(cond_limpia)
+                    or _es_valido_08(esp_limpio)
+                )
+
+                if not tiene_cat_valida or not tiene_propuesta_valida:
+                    filas_descartadas_08 += 1
+                    continue
+
+                filas_validas_08.append({
+                    "fila_excel": idx_t + 2,
+                    "cat_limpia": cat_limpia,
+                    "cat_norm": cat_norm,
+                    "sis_limpio": sis_limpio,
+                    "cond_limpia": cond_limpia,
+                    "esp_limpio": esp_limpio,
+                })
+
+            if filas_descartadas_08 > 0:
+                mensajes_tecnicas.append(
+                    f"ℹ️ Se excluyeron {filas_descartadas_08} fila(s) sin categoría válida o sin propuesta técnica real."
+                )
+
+            if not filas_validas_08:
+                score_tecnicas = 0.0
+                mensajes_tecnicas.append("❌ No se encontraron filas técnicas válidas con categoría y propuesta en '08_caracteristicas_tecnicas.xlsx' (0 pts).")
+                st.session_state["parametros_08_para_10"] = []
+            else:
+                df_tec_validas = pd.DataFrame(filas_validas_08)
+                cats_presentes = set(df_tec_validas['cat_norm'].unique())
+                cats_validas_presentes = [c for c in categorias_requeridas if c in cats_presentes]
+
+                puntos_base_tec = len(cats_validas_presentes) * 10.0
+                score_tecnicas += puntos_base_tec
+                mensajes_tecnicas.append(f"✅ Categorías técnicas presentes ({len(cats_validas_presentes)}/5): +{puntos_base_tec} pts base.")
+
+                faltantes_tec = [c for c in categorias_requeridas if c not in cats_presentes]
+                if faltantes_tec:
+                    mensajes_tecnicas.append(f"⚠️ Faltan las siguientes categorías obligatorias (-10 pts c/u): {faltantes_tec}.")
+
+                conteo_cat = df_tec_validas['cat_norm'].value_counts()
+                puntos_adicionales_tec = 0.0
+                for cat in categorias_requeridas:
+                    num_prop = int(conteo_cat.get(cat, 0))
+                    if num_prop >= 3:
+                        puntos_adicionales_tec += 10.0
+                        mensajes_tecnicas.append(f"⭐ Categoría '{cat}' cuenta con {num_prop} propuestas (>= 3): +10 pts adicionales.")
+                    else:
+                        mensajes_tecnicas.append(f"ℹ️ Categoría '{cat}' cuenta con {num_prop} propuesta(s) (< 3): 0 pts adicionales.")
+
+                score_tecnicas += puntos_adicionales_tec
+                score_tecnicas = min(score_tecnicas, 100.0)
+
+                for item_08 in filas_validas_08:
+                    # Mini-prompt centrado en Columnas C (condicionante_morfologica) y D (espacio_afectado_id)
+                    partes_mp = [f"Categoría: {item_08['cat_limpia']}."]
+                    if _es_valido_08(item_08['cond_limpia']):
+                        partes_mp.append(f"Condicionante morfológica (Col. C): {item_08['cond_limpia']}.")
+                    if _es_valido_08(item_08['esp_limpio']):
+                        partes_mp.append(f"Espacio afectado ID (Col. D): {item_08['esp_limpio']}.")
+                    if _es_valido_08(item_08['sis_limpio']):
+                        partes_mp.append(f"Sistema propuesto (Col. B): {item_08['sis_limpio']}.")
+
                     parametros_08_para_10.append({
-                        "fila": idx_t + 2,
-                        "categoria_tecnica": cat_t,
-                        "parametro_o_eje": cat_t or "Característica técnica",
-                        "mini_prompt": f"Categoría: {cat_t}. Propuesta: {desc_t}. Especificación técnica: {esp_t}.".strip()
+                        "fila": item_08["fila_excel"],
+                        "categoria_tecnica": item_08["cat_limpia"],
+                        "sistema_propuesto": item_08["sis_limpio"],
+                        "condicionante_morfologica": item_08["cond_limpia"],
+                        "espacio_afectado_id": item_08["esp_limpio"],
+                        "parametro_o_eje": item_08["cat_limpia"] or "Característica técnica",
+                        "criterio_plantilla_10": "flexible",
+                        "mini_prompt": " ".join(partes_mp).strip()
                     })
-            st.session_state["parametros_08_para_10"] = parametros_08_para_10
+                st.session_state["parametros_08_para_10"] = parametros_08_para_10
     else:
         score_tecnicas = 0.0
         mensajes_tecnicas.append("❌ Entregable 08 no cargado.")
